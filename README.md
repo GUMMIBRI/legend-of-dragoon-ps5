@@ -19,3 +19,13 @@ Console observations include improved full-screen movies, with remaining video/a
 ## Attribution and licenses
 
 PSXRecomp is by RetroPortingToolKit and contributors, under its PolyForm Noncommercial license and additional permissions. Framework modifications retain those notices. The Severed Chains patch is based on Legend-of-Dragoon-Modding/Severed-Chains and retains AGPL-3.0 coverage. Bundled AMD FSR source keeps its own upstream license. See `licenses/` and the notices in the pinned upstream trees. Third-party permissions do not grant rights to the original game.
+
+<!-- gummibri-kofi -->
+## Support GUMMIBRI's port work
+
+If you would like to support GUMMIBRI's work on this fork, [buy a coffee on Ko-fi](https://ko-fi.com/gummibri). Support is optional.
+
+[<img src="https://raw.githubusercontent.com/GUMMIBRI/parasite-eve-ps5/main/docs/support/kofi.svg" alt="Scan to support GUMMIBRI on Ko-fi" width="160" height="160">](https://ko-fi.com/gummibri)
+
+https://ko-fi.com/gummibri
+<!-- /gummibri-kofi -->
