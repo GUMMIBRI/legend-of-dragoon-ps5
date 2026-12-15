@@ -2,6 +2,10 @@
 
 Source snapshot of the native PS5 port and its Severed Chains disc-directory compatibility change. This is not a game download, a store release or a claim that all features work.
 
+## December 14 test update
+
+See the [audio recovery and movie framing experiment](experiments/audio-recovery/) for the cumulative runtime patch and host test. The opening movie framing improved. FMV and New Game audio still stutter on console. This experimental source snapshot includes no playable release.
+
 ## Architecture and source
 
 The current native PS5 build uses PSXRecomp. Severed Chains is a separate Java engine used as an artwork/format reference; its small unpacker patch is included separately. These are distinct upstream projects, with their original licenses and credits retained. This repository does not claim that the native port is the complete Severed Chains engine or supports all its mods.
