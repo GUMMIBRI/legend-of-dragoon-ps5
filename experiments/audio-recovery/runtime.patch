@@ -1,0 +1,1211 @@
+diff --git a/runtime/include/dragoon_movie_advance.h b/runtime/include/dragoon_movie_advance.h
+new file mode 100644
+index 0000000..02fc888
+--- /dev/null
++++ b/runtime/include/dragoon_movie_advance.h
+@@ -0,0 +1,13 @@
++#ifndef DRAGOON_MOVIE_ADVANCE_H
++#define DRAGOON_MOVIE_ADVANCE_H
++/* Keep an explicitly requested advance through a short XA gap while video is
++ * still active. Never continue through a mode change or network/resimulation. */
++static inline int dragoon_movie_advance_step(int requested, int depth24,
++    int recent_mdec, int xa, int blocked, unsigned *gap) {
++    if (!gap) return 0;
++    if (!requested || blocked || !depth24 || !recent_mdec) { *gap=0; return 0; }
++    if (xa) { *gap=0; return 1; }
++    if (*gap < 4) { ++*gap; return 1; }
++    *gap=0; return 0;
++}
++#endif
+diff --git a/runtime/include/gpu_vk_renderer.h b/runtime/include/gpu_vk_renderer.h
+index c31f17a..a40f44f 100644
+--- a/runtime/include/gpu_vk_renderer.h
++++ b/runtime/include/gpu_vk_renderer.h
+@@ -25,6 +25,8 @@ int  vk_renderer_init_context(struct SDL_Window *win);
+ 
+ /* Tear down all Vulkan objects (idempotent). */
+ void vk_renderer_shutdown(void);
++/* Nonzero while GPU ownership is retained after an uncertain shutdown wait. */
++int vk_renderer_shutdown_retained(void);
+ 
+ /* Present the displayed VRAM region straight from the GPU VRAM image to the
+  * swapchain (15-bit frames; deterministic, no readback). Returns 1 on success,
+diff --git a/runtime/src/dragoon_menu.c b/runtime/src/dragoon_menu.c
+index 4f2a7db..e4e7dc9 100644
+--- a/runtime/src/dragoon_menu.c
++++ b/runtime/src/dragoon_menu.c
+@@ -1,5 +1,6 @@
+ 
+ #include "dragoon_menu.h"
++#include "gpu_hd_textures.h"
+ #include <stdio.h>
+ #include <string.h>
+ #define W 640
+@@ -40,9 +41,12 @@ static const uint8_t FONT8[59][8] = {
+ static uint32_t image[W * H];
+ static DragoonMenuCallbacks cb;
+ static int opened, selected, count;
+-static enum DragoonMenuSetting rows[DRAGOON_MENU_SETTING_COUNT];
++static int effective_scale;
++static char pack_summary[84];
++void dragoon_menu_set_effective_scale(int scale) { effective_scale=scale; }
++static enum DragoonMenuSetting rows[DRAGOON_MENU_SETTING_COUNT + 1];
+ static const char *const labels[] = {"FILL THE TV", "MOVIE BORDERS", "SCALING FILTER",
+-    "FSR UPSCALE", "FSR SHARPNESS", "PICTURE DETAIL", "FAST-FORWARD MOVIE"};
++    "FSR UPSCALE", "FSR SHARPNESS", "PICTURE DETAIL", "FAST-FORWARD MOVIE", "PLAYBACK TRACE", "HD TEXTURES"};
+ static void rect(int x, int y, int w, int h, uint32_t c) {
+     int i,j;
+     if(x<0){w+=x;x=0;} if(y<0){h+=y;y=0;}
+@@ -62,12 +66,21 @@ void dragoon_menu_init(const DragoonMenuCallbacks *callbacks) {
+     memset(&cb,0,sizeof cb); if(callbacks)cb=*callbacks;
+     opened=selected=count=0;
+ }
++static void refresh_pack_summary(void) {
++    GpuHdTextureDiag stats = {0};
++    gpu_hd_textures_get_diag(&stats);
++    snprintf(pack_summary, sizeof pack_summary, "HD PACK %s   ENTRIES %zu   DRAWS APPLIED %llu",
++             stats.replacements ? "ON" : "OFF", stats.replacement_count,
++             (unsigned long long)stats.applied_draws);
++}
+ int dragoon_menu_open(void) {
+     int i,v; count=0; selected=0;
++    rows[count++]=DRAGOON_MENU_SETTING_COUNT; /* Resume is always available. */
+     if(cb.get && cb.set) for(i=0;i<DRAGOON_MENU_SETTING_COUNT;i++)
+         if((cb.capabilities & DRAGOON_MENU_CAP(i)) && cb.get(cb.context,(enum DragoonMenuSetting)i,&v))
+             rows[count++]=(enum DragoonMenuSetting)i;
+     opened = count != 0;
++    refresh_pack_summary();
+     return opened;
+ }
+ void dragoon_menu_close(void) { opened=0; }
+@@ -84,9 +97,13 @@ void dragoon_menu_input(int input, int repeat) {
+     if(input!=DRAGOON_MENU_LEFT && input!=DRAGOON_MENU_RIGHT && input!=DRAGOON_MENU_ACCEPT)return;
+     if(repeat && input==DRAGOON_MENU_ACCEPT)return;
+     setting = rows[selected];
+-    max = setting == DRAGOON_MENU_FSR_SHARPNESS ? 100 : setting == DRAGOON_MENU_SCALE ? 4 : 1;
++    if (setting == DRAGOON_MENU_SETTING_COUNT) {
++        if (input == DRAGOON_MENU_ACCEPT && !repeat) dragoon_menu_close();
++        return;
++    }
++    max = setting == DRAGOON_MENU_FSR_SHARPNESS ? 100 : setting == DRAGOON_MENU_SCALE ? 2 : 1;
+     if(!cb.get(cb.context,setting,&v))return;
+-    if (setting == DRAGOON_MENU_ADVANCE_MOVIE) {
++    if (setting == DRAGOON_MENU_ADVANCE_MOVIE || setting == DRAGOON_MENU_TRACE) {
+         if (input == DRAGOON_MENU_ACCEPT && !repeat && cb.set(cb.context, setting, 1))
+             dragoon_menu_close();
+         return;
+@@ -103,6 +120,12 @@ void dragoon_menu_input(int input, int repeat) {
+         if(v<0 || v>1)return;
+         next=1-v;
+     }
++    if (setting == DRAGOON_MENU_HD) {
++        if (repeat) return;
++        if (cb.set(cb.context, setting, next)) refresh_pack_summary();
++        else snprintf(pack_summary, sizeof pack_summary, "HD PACK UNAVAILABLE - SEE RUNTIME LOG");
++        return;
++    }
+     cb.set(cb.context,setting,next);
+ }
+ int dragoon_menu_overlay_image(const uint32_t **pixels, int *w, int *h) {
+@@ -116,11 +139,16 @@ int dragoon_menu_overlay_image(const uint32_t **pixels, int *w, int *h) {
+     rect(36,105,568,2,0xff374454u);
+     if(!count)text(42,145,"NO OPTIONS AVAILABLE",2,0xffa1acbbu);
+     for(i=0;i<count;i++) {
+-        int y = 120 + i * 39;
++        int y = 120 + i * (count > 9 ? 26 : count > 8 ? 29 : count > 7 ? 34 : 39);
+         enum DragoonMenuSetting s = rows[i];
+-        if(i==selected)rect(34,y-5,572,32,0xff27496cu);
++        if(i==selected)rect(34,y-5,572,28,0xff27496cu);
++        if(s==DRAGOON_MENU_SETTING_COUNT) {
++            text(45,y,"RESUME",2,0xffedf2fau);
++            text(410,y,"PRESS X",2,0xffb6d8ffu);
++            continue;
++        }
+         text(45,y,labels[s],2,0xffedf2fau);
+-        const int maximum = s == DRAGOON_MENU_FSR_SHARPNESS ? 100 : s == DRAGOON_MENU_SCALE ? 4 : 1;
++        const int maximum = s == DRAGOON_MENU_FSR_SHARPNESS ? 100 : s == DRAGOON_MENU_SCALE ? 2 : s == DRAGOON_MENU_TRACE ? 2 : 1;
+         const int minimum = s == DRAGOON_MENU_SCALE ? 1 : 0;
+         if (!cb.get(cb.context, s, &v) || v < minimum || v > maximum)
+             snprintf(value,sizeof value,"UNAVAILABLE");
+@@ -129,14 +157,18 @@ int dragoon_menu_overlay_image(const uint32_t **pixels, int *w, int *h) {
+         else if(s==DRAGOON_MENU_FMV_BLUR)snprintf(value,sizeof value,"< %s >",v?"BLURRED":"BLACK");
+         else if(s==DRAGOON_MENU_FILTER)snprintf(value,sizeof value,"< %s >",v?"LINEAR":"NEAREST");
+         else if(s==DRAGOON_MENU_ADVANCE_MOVIE)snprintf(value,sizeof value,"PRESS X");
++        else if(s==DRAGOON_MENU_TRACE)snprintf(value,sizeof value,v==0?"ARM X":v==1?"STOP X":"PENDING");
+         else snprintf(value,sizeof value,"< %s >",v?"ON":"OFF");
+         text(410,y,value,2,0xffb6d8ffu);
+     }
+     for(i=0;i<count;i++) if(rows[i]==DRAGOON_MENU_SCALE) {
+-        text(40,382,"PICTURE DETAIL: RESTART REQUIRED",1,0xffaebac9u); break;
++        char status[80];
++        snprintf(status,sizeof status,"ACTIVE %dX - REQUESTED SCALE APPLIES AFTER RESTART",effective_scale);
++        text(40,382,status,1,0xffaebac9u); break;
+     }
+-    rect(36,402,568,2,0xff374454u);
++    text(40,394,pack_summary,1,0xffb6d8ffu); rect(36,406,568,2,0xff374454u);
+     text(40,416,"D-PAD: SELECT / CHANGE",1,0xffaebac9u);
+     text(40,436,"X: CHANGE   CIRCLE / L3+R3: CLOSE",1,0xffaebac9u);
+     *pixels=image; *w=W; *h=H; return 1;
+ }
++
+diff --git a/runtime/src/dragoon_menu.h b/runtime/src/dragoon_menu.h
+index 62bdaa6..e2ade7d 100644
+--- a/runtime/src/dragoon_menu.h
++++ b/runtime/src/dragoon_menu.h
+@@ -5,11 +5,12 @@
+ extern "C" {
+ #endif
+ /* Advertise settings with functional get/set callbacks. Fill/blur/filter/FSR are
+- * boolean, sharpness is 0..100 percent, and scale is 1..4 after restart. */
++ * boolean, sharpness is 0..100 percent, and scale is 1..8 after restart. */
+ enum DragoonMenuSetting { DRAGOON_MENU_GAMEPLAY_FILL, DRAGOON_MENU_FMV_BLUR,
+     DRAGOON_MENU_FILTER, DRAGOON_MENU_FSR, DRAGOON_MENU_FSR_SHARPNESS, DRAGOON_MENU_SCALE,
+     DRAGOON_MENU_ADVANCE_MOVIE,
+-    DRAGOON_MENU_SETTING_COUNT };
++    DRAGOON_MENU_TRACE,
++    DRAGOON_MENU_HD, DRAGOON_MENU_SETTING_COUNT };
+ #define DRAGOON_MENU_CAP(setting) (1u << (setting))
+ enum DragoonMenuInput { DRAGOON_MENU_TOGGLE, DRAGOON_MENU_BACK,
+     DRAGOON_MENU_UP, DRAGOON_MENU_DOWN, DRAGOON_MENU_LEFT,
+@@ -25,6 +26,7 @@ typedef struct DragoonMenuCallbacks {
+ void dragoon_menu_init(const DragoonMenuCallbacks *callbacks);
+ int dragoon_menu_open(void);
+ void dragoon_menu_close(void);
++void dragoon_menu_set_effective_scale(int scale);
+ int dragoon_menu_is_open(void);
+ void dragoon_menu_input(int input, int repeat);
+ /* 640x480 opaque ARGB8888, compatible with the existing Vulkan OSD copy. */
+diff --git a/runtime/src/gpu_hd_textures.cpp b/runtime/src/gpu_hd_textures.cpp
+index bf8a87c..894a3a7 100644
+--- a/runtime/src/gpu_hd_textures.cpp
++++ b/runtime/src/gpu_hd_textures.cpp
+@@ -293,6 +293,10 @@ extern "C" void gpu_hd_textures_set_renderer_hooks(const GpuHdTextureRendererHoo
+ extern "C" int gpu_hd_textures_configure(const char* root, int replacements,
+                                           int dump, char* error, size_t capacity) {
+     if (error && capacity) error[0] = 0;
++#if defined(DRAGOON_PS5)
++    /* No qualified atomic no-overwrite publication API in this runtime. */
++    if (dump) { fail(error, capacity, "Texture dump export is unavailable on PS5; replacement loading remains available."); return 0; }
++#endif
+     if ((!root || !root[0]) && !replacements && !dump) {
+         gpu_hd_textures_shutdown(); return 1;
+     }
+@@ -314,32 +318,7 @@ extern "C" int gpu_hd_textures_configure(const char* root, int replacements,
+             std::filesystem::create_directories(directory / "dumps");
+         }
+         if (!duck_texture_pack_create(root, &next->duck, error, capacity)) return 0;
+-        if (next->replacements) {
+-            /* Replacements decoded and resident before the game draws, within
+-             * kPreloadMaxBytes; the rest stays on the budgeted async path. */
+-            const auto t0 = std::chrono::steady_clock::now();
+-            HdTexturePreloadResult dr{}, br{};
+-            const int dstatus = duck_texture_pack_preload(next->duck, kPreloadMaxBytes,
+-                                                          kPreloadThreads, &dr);
+-            int bstatus = 1;
+-            if (next->beetle) {
+-                const size_t left = dr.bytes < kPreloadMaxBytes ? kPreloadMaxBytes - dr.bytes : 0;
+-                bstatus = hd_texture_pack_preload(next->beetle, left, kPreloadThreads, &br);
+-            }
+-            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+-                std::chrono::steady_clock::now() - t0).count();
+-            const int requested = dr.requested + br.requested;
+-            if (requested > 0 || dstatus < 0 || bstatus < 0)
+-                std::fprintf(stdout, "psxrecomp: texture pack: preloaded %d/%d images (%.1f MiB) in %lld ms"
+-                             "%s; %d over the %u MiB preload cap, %d failed (%d worker errors);"
+-                             " the rest decode on demand\n",
+-                             dr.loaded + br.loaded, requested, (dr.bytes + br.bytes) / 1048576.0,
+-                             static_cast<long long>(ms),
+-                             (dstatus < 0 || bstatus < 0) ? " (preload error)" :
+-                             (dstatus == 1 && bstatus == 1) ? " (complete)" : " (partial)",
+-                             dr.over_budget + br.over_budget, static_cast<unsigned>(kPreloadMaxBytes / (1024u * 1024u)),
+-                             dr.failed + br.failed, dr.worker_errors + br.worker_errors);
+-        }
++        if (next->replacements) std::fprintf(stderr,"Dragoon HD: on-demand decoding active\n");
+         /* Quiesce renderer users (GL render thread: dump_draw appends to the
+          * old session's sources) before flushing its dumps or reading its
+          * residency; the cache is rebuilt from the new session. */
+@@ -708,3 +687,4 @@ extern "C" void gpu_hd_textures_observe_draw(uint16_t tp, uint16_t cx, uint16_t
+         ++session->diag.draw_queries; dump_query(query, semi);
+     }
+ }
++
+diff --git a/runtime/src/gpu_vk_renderer.c b/runtime/src/gpu_vk_renderer.c
+index b67a83f..0cdced4 100644
+--- a/runtime/src/gpu_vk_renderer.c
++++ b/runtime/src/gpu_vk_renderer.c
+@@ -42,6 +42,7 @@
+  * backend so the runtime still builds and simply falls back to software. */
+ int  vk_renderer_init_context(struct SDL_Window *win) { (void)win; return 0; }
+ void vk_renderer_shutdown(void) {}
++int vk_renderer_shutdown_retained(void) { return 0; }
+ int  vk_renderer_present_vram(int a,int b,int c,int d,int e,int f){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;return 0;}
+ int  vk_renderer_present_wide(int a,int b,int c,int d){(void)a;(void)b;(void)c;(void)d;return 0;}
+ void vk_renderer_present_cpu(const uint32_t*p,int w,int h,int l,int f){(void)p;(void)w;(void)h;(void)l;(void)f;}
+@@ -114,6 +115,7 @@ static PFN_vkGetDeviceProcAddr   p_vkGetDeviceProcAddr;
+     X(vkDestroyInstance) \
+     X(vkEnumeratePhysicalDevices) \
+     X(vkGetPhysicalDeviceProperties) \
++    X(vkGetPhysicalDeviceImageFormatProperties) \
+     X(vkGetPhysicalDeviceQueueFamilyProperties) \
+     X(vkGetPhysicalDeviceMemoryProperties) \
+     X(vkGetPhysicalDeviceFormatProperties) \
+@@ -219,6 +221,9 @@ static uint32_t         s_qfam = 0;       /* graphics+present queue family */
+ static VkQueue          s_queue;
+ static VkCommandPool    s_cmd_pool;       /* present command buffers */
+ static VkCommandPool    s_work_pool;      /* one-shot work CBs (reset at gpu_sync) */
++/* Failed teardown retains the complete context until an explicit later
++ * shutdown establishes completion. No retry may overwrite these handles. */
++static int              s_shutdown_retained;
+ static int              s_work_pending;   /* submitted work not yet waited */
+ static VkPhysicalDeviceMemoryProperties s_memprops;
+ 
+@@ -748,7 +753,13 @@ static VkResult vk_gpu_sync_internal(void) {
+         uint64_t wait_start = SDL_GetPerformanceCounter();
+         VkResult wait_result = p_vkQueueWaitIdle(s_queue);
+         s_perf_cur.wait_us += perf_elapsed_us(wait_start);
+-        if (result == VK_SUCCESS) result = wait_result;
++        if (wait_result != VK_SUCCESS) {
++            /* OOM is not completion. Preserve pool, deferred staging and all
++             * sub-allocation cursors for shutdown's independently checked wait.
++             * Even device loss goes straight to teardown, never normal reuse. */
++            ++s_prov_error_epoch;
++            return wait_result;
++        }
+         /* RELEASE_RESOURCES so the per-op command buffers allocated since the
+          * last sync are actually freed (a plain reset only recycles them, and
+          * begin_oneshot always allocates fresh -> unbounded growth). */
+@@ -903,11 +914,16 @@ static int create_instance(void) {
+ 
+ static int pick_device(void) {
+     uint32_t n = 0;
+-    p_vkEnumeratePhysicalDevices(s_instance, &n, NULL);
+-    if (!n) return vk_die("no Vulkan physical devices");
++    VkResult status = p_vkEnumeratePhysicalDevices(s_instance, &n, NULL);
++    if (status != VK_SUCCESS || !n) return vk_die("physical device count query failed");
+     if (n > 8) n = 8;
+-    VkPhysicalDevice devs[8];
+-    p_vkEnumeratePhysicalDevices(s_instance, &n, devs);
++    const uint32_t capacity = n;
++    VkPhysicalDevice devs[8] = {0};
++    status = p_vkEnumeratePhysicalDevices(s_instance, &n, devs);
++    if ((status != VK_SUCCESS && status != VK_INCOMPLETE) || !n || n > capacity)
++        return vk_die("physical device list query failed");
++    for (uint32_t i = 0; i < n; ++i)
++        if (!devs[i]) return vk_die("invalid physical device");
+ 
+     /* Prefer a discrete GPU with a graphics+present queue family. */
+     VkPhysicalDevice best = VK_NULL_HANDLE; uint32_t best_fam = 0; int best_score = -1;
+@@ -950,19 +966,23 @@ static int create_device(void) {
+     return s_queue ? 1 : vk_die("no Vulkan graphics queue");
+ }
+ 
+-static VkPresentModeKHR choose_present_mode(void) {
++static int choose_present_mode(VkPresentModeKHR *selected) {
+     uint32_t n = 0;
+-    p_vkGetPhysicalDeviceSurfacePresentModesKHR(s_phys, s_surface, &n, NULL);
++    VkResult status = p_vkGetPhysicalDeviceSurfacePresentModesKHR(s_phys, s_surface, &n, NULL);
++    if (status != VK_SUCCESS || !n) return vk_die("present mode count query failed");
+     if (n > 8) n = 8;
+-    VkPresentModeKHR modes[8];
+-    p_vkGetPhysicalDeviceSurfacePresentModesKHR(s_phys, s_surface, &n, modes);
++    const uint32_t capacity = n;
++    VkPresentModeKHR modes[8] = {0};
++    status = p_vkGetPhysicalDeviceSurfacePresentModesKHR(s_phys, s_surface, &n, modes);
++    if ((status != VK_SUCCESS && status != VK_INCOMPLETE) || !n || n > capacity)
++        return vk_die("present mode list query failed");
+     /* The frontend already owns frame cadence. Prefer MAILBOX for tear-free
+      * delivery so FIFO does not introduce a second blocking pacer. */
+     VkPresentModeKHR want = (s_present_mode_req == 0)
+                           ? VK_PRESENT_MODE_IMMEDIATE_KHR
+                           : VK_PRESENT_MODE_MAILBOX_KHR;
+-    for (uint32_t i = 0; i < n; i++) if (modes[i] == want) return want;
+-    return VK_PRESENT_MODE_FIFO_KHR;  /* always supported */
++    for (uint32_t i = 0; i < n; i++) if (modes[i] == want) { *selected = want; return 1; }
++    *selected = VK_PRESENT_MODE_FIFO_KHR; return 1;  /* guaranteed by Vulkan */
+ }
+ 
+ static void destroy_swapchain(void);
+@@ -1014,7 +1034,7 @@ static int create_swapchain(void) {
+     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+     ci.preTransform = caps.currentTransform;
+     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+-    ci.presentMode = choose_present_mode();
++    if (!choose_present_mode(&ci.presentMode)) return 0;
+     ci.clipped = VK_TRUE;
+     if (p_vkCreateSwapchainKHR(s_dev, &ci, NULL, &s_swapchain) != VK_SUCCESS)
+         return vk_die("vkCreateSwapchainKHR failed");
+@@ -1068,6 +1088,35 @@ static int create_sync(void) {
+     return 1;
+ }
+ 
++/* Retry classification is restricted to dimensions and scaled-image device OOM.
++ * Device loss, WSI, shader errors, host OOM and unsupported formats are fatal. */
++static int s_scale_retry;
++static int scaled_image_result(VkResult result, int scaled) {
++    if (scaled && result == VK_ERROR_OUT_OF_DEVICE_MEMORY) s_scale_retry = 1;
++    return result == VK_SUCCESS;
++}
++static int image_extent_supported(VkFormat fmt, int w, int h, VkImageUsageFlags usage) {
++    VkPhysicalDeviceProperties props;
++    p_vkGetPhysicalDeviceProperties(s_phys, &props);
++    if (w <= 0 || h <= 0) return 0;
++    if ((uint32_t)w > props.limits.maxImageDimension2D ||
++        (uint32_t)h > props.limits.maxImageDimension2D) {
++        s_scale_retry = s_scale > 1; return 0;
++    }
++    if ((usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
++        ((uint32_t)w > props.limits.maxFramebufferWidth || (uint32_t)h > props.limits.maxFramebufferHeight)) {
++        s_scale_retry = s_scale > 1; return 0;
++    }
++    VkImageFormatProperties limits;
++    VkResult result = p_vkGetPhysicalDeviceImageFormatProperties(s_phys, fmt,
++        VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &limits);
++    if (result != VK_SUCCESS) return 0;
++    if ((uint32_t)w > limits.maxExtent.width || (uint32_t)h > limits.maxExtent.height) {
++        s_scale_retry = s_scale > 1; return 0;
++    }
++    return 1;
++}
++
+ /* The VRAM image: RGBA8, transfer src+dst (fills via clear, copies, present
+  * blit) + color attachment (geometry, Phase 2). Created in UNDEFINED, cleared
+  * to black, left in TRANSFER_SRC_OPTIMAL between frames. */
+@@ -1085,7 +1134,8 @@ static int create_vram_image(void) {
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+     ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+-    if (p_vkCreateImage(s_dev, &ci, NULL, &s_vram_img) != VK_SUCCESS)
++    if (!image_extent_supported(ci.format, ci.extent.width, ci.extent.height, ci.usage)) return vk_die("VRAM extent unsupported");
++    if (!scaled_image_result(p_vkCreateImage(s_dev, &ci, NULL, &s_vram_img), s_scale > 1))
+         return vk_die("vram image create failed");
+ 
+     VkMemoryRequirements req; p_vkGetImageMemoryRequirements(s_dev, s_vram_img, &req);
+@@ -1093,7 +1143,7 @@ static int create_vram_image(void) {
+     mi.allocationSize = req.size;
+     mi.memoryTypeIndex = find_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+     if (mi.memoryTypeIndex == UINT32_MAX) return vk_die("no device-local memory");
+-    if (p_vkAllocateMemory(s_dev, &mi, NULL, &s_vram_mem) != VK_SUCCESS)
++    if (!scaled_image_result(p_vkAllocateMemory(s_dev, &mi, NULL, &s_vram_mem), s_scale > 1))
+         return vk_die("vram memory alloc failed");
+     if (p_vkBindImageMemory(s_dev, s_vram_img, s_vram_mem, 0) != VK_SUCCESS)
+         return vk_die("vram memory bind failed");
+@@ -1145,30 +1195,48 @@ typedef struct { int scale, off_x, off_y; } PackPush;          /* 12 bytes */
+ static int make_image(VkFormat fmt, int w, int h, VkImageUsageFlags usage,
+                       VkImageAspectFlags aspect,
+                       VkImage *img, VkDeviceMemory *mem, VkImageView *view) {
++    VkImage local_img = VK_NULL_HANDLE;
++    VkDeviceMemory local_mem = VK_NULL_HANDLE;
++    VkImageView local_view = VK_NULL_HANDLE;
+     VkImageCreateInfo ci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+     ci.imageType = VK_IMAGE_TYPE_2D; ci.format = fmt;
+     ci.extent.width = w; ci.extent.height = h; ci.extent.depth = 1;
+     ci.mipLevels = 1; ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT;
+     ci.tiling = VK_IMAGE_TILING_OPTIMAL; ci.usage = usage;
+     ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+-    if (p_vkCreateImage(s_dev, &ci, NULL, img) != VK_SUCCESS) return vk_die("image create failed");
+-    VkMemoryRequirements req; p_vkGetImageMemoryRequirements(s_dev, *img, &req);
++    if (!image_extent_supported(fmt, w, h, usage)) return vk_die("image extent unsupported");
++    if (!scaled_image_result(p_vkCreateImage(s_dev, &ci, NULL, &local_img), w > VRAM_W || h > VRAM_H)) return vk_die("image create failed");
++    VkMemoryRequirements req; p_vkGetImageMemoryRequirements(s_dev, local_img, &req);
+     VkMemoryAllocateInfo mi = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+     mi.allocationSize = req.size;
+     mi.memoryTypeIndex = find_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+-    if (mi.memoryTypeIndex == UINT32_MAX || p_vkAllocateMemory(s_dev, &mi, NULL, mem) != VK_SUCCESS)
+-        return vk_die("image memory alloc failed");
+-    if (p_vkBindImageMemory(s_dev, *img, *mem, 0) != VK_SUCCESS)
+-        return vk_die("image memory bind failed");
++    if (mi.memoryTypeIndex == UINT32_MAX || !scaled_image_result(p_vkAllocateMemory(s_dev, &mi, NULL, &local_mem), w > VRAM_W || h > VRAM_H))
++        goto fail_alloc;
++    if (p_vkBindImageMemory(s_dev, local_img, local_mem, 0) != VK_SUCCESS)
++        goto fail_bind;
+     if (view) {
+         VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+-        vi.image = *img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = fmt;
++        vi.image = local_img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = fmt;
+         vi.subresourceRange.aspectMask = aspect;
+         vi.subresourceRange.levelCount = 1; vi.subresourceRange.layerCount = 1;
+-        if (p_vkCreateImageView(s_dev, &vi, NULL, view) != VK_SUCCESS)
+-            return vk_die("image view failed");
++        if (p_vkCreateImageView(s_dev, &vi, NULL, &local_view) != VK_SUCCESS)
++            goto fail_view;
+     }
++    *img = local_img;
++    *mem = local_mem;
++    if (view) *view = local_view;
+     return 1;
++fail_view:
++    if (local_img) p_vkDestroyImage(s_dev, local_img, NULL);
++    if (local_mem) p_vkFreeMemory(s_dev, local_mem, NULL);
++    return vk_die("image view failed");
++fail_bind:
++    if (local_img) p_vkDestroyImage(s_dev, local_img, NULL);
++    if (local_mem) p_vkFreeMemory(s_dev, local_mem, NULL);
++    return vk_die("image memory bind failed");
++fail_alloc:
++    if (local_img) p_vkDestroyImage(s_dev, local_img, NULL);
++    return vk_die("image memory alloc failed");
+ }
+ 
+ static VkFormat choose_ds_format(void) {
+@@ -1202,6 +1270,8 @@ static int create_buffer_mapped(VkDeviceSize size, VkBuffer *buf, VkDeviceMemory
+ 
+ /* Build all render targets, samplers, descriptors, pipeline layouts and the
+  * pack compute pipeline. Graphics pipelines are built lazily by get_pipeline. */
++static VkPipeline get_pipeline(int prog, int topo, int blend, int stencil, int cmask);
++
+ static int create_render_targets(void) {
+     int S = s_scale;
+ 
+@@ -1288,7 +1358,7 @@ static int create_render_targets(void) {
+     VkFramebufferCreateInfo fi = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+     fi.renderPass = s_rpass; fi.attachmentCount = 2; fi.pAttachments = fbviews;
+     fi.width = VRAM_W * S; fi.height = VRAM_H * S; fi.layers = 1;
+-    if (p_vkCreateFramebuffer(s_dev, &fi, NULL, &s_fbo) != VK_SUCCESS)
++    if (!scaled_image_result(p_vkCreateFramebuffer(s_dev, &fi, NULL, &s_fbo), S > 1))
+         return vk_die("framebuffer failed");
+ 
+     /* Nearest sampler (texelFetch ignores filtering/addressing, but a combined
+@@ -1409,8 +1479,13 @@ static int create_render_targets(void) {
+     /* CPU VRAM writes made before the context existed (facade routed to us
+      * since gr_init, s_ready was 0) accumulated only in the CPU array — seed
+      * a full-frame upload so the GPU images start coherent with it. */
++    if (s_vram && !get_pipeline(2, 0, 0, 0, 0))
++        return vk_die("initial CPU VRAM upload pipeline failed");
+     up_add(0, 0, VRAM_W - 1, VRAM_H - 1);
+     flush_cpu_upload();
++    if (s_upload_failed) return vk_die("initial CPU VRAM upload failed");
++    if (s_vram && gpu_sync() != VK_SUCCESS)
++        return vk_die("initial CPU VRAM upload submission failed");
+     return 1;
+ }
+ 
+@@ -1548,7 +1623,8 @@ static inline uint16_t rgba8_to_rgb555(const uint8_t in[4]) {
+                       (in[3] >= 0x80 ? 0x8000 : 0));
+ }
+ 
+-int vk_renderer_init_context(SDL_Window *win) {
++static int vk_renderer_init_attempt(SDL_Window *win) {
++    s_scale_retry = 0;
+     s_win = win;
+ #if defined(PSX_SDL3)
+     if (!SDL_Vulkan_LoadLibrary(NULL))
+@@ -1603,10 +1679,38 @@ fail:
+     return 0;
+ }
+ 
++int vk_renderer_init_context(SDL_Window *win) {
++    if (s_shutdown_retained) {
++        s_scale_retry = 0;
++        return vk_die("initialization blocked: prior GPU resources retained after unsuccessful shutdown wait");
++    }
++    const int requested = s_scale;
++    for (;;) {
++        if (vk_renderer_init_attempt(win)) {
++            fprintf(stdout, "psxrecomp: Vulkan scale requested=%dx effective=%dx\n", requested, s_scale);
++            return 1;
++        }
++        if (!s_scale_retry || s_scale <= 1) return 0;
++        --s_scale;
++        fprintf(stdout, "psxrecomp: retrying Vulkan initialization at %dx after scaled image failure\n", s_scale);
++    }
++}
++
+ static void cpres_cache_free(void);   /* fwd: CPU-present resource cache */
+ static void osd_staging_free(void);
+-static void release_device_resources(void) {
+-    p_vkDeviceWaitIdle(s_dev);
++static int release_device_resources(void) {
++    VkResult idle = p_vkDeviceWaitIdle(s_dev);
++    if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) {
++        /* No bounded wait can prove completion here. Retain the entire device,
++         * instance, loader and resource bookkeeping; an explicit later shutdown
++         * may retry once. Do not retry initialization or unload their owner. */
++        fprintf(stderr, "psxrecomp: Vulkan shutdown wait failed (%d); retaining GPU resources\n", (int)idle);
++        return 0;
++    }
++    /* Vulkan device-loss rules permit resource destruction after DEVICE_LOST
++     * from this wait. This is abandonment, not successful rendering/recovery. */
++    if (idle == VK_ERROR_DEVICE_LOST)
++        vk_log("device lost during shutdown; destroying abandoned GPU resources");
+ 
+     /* Discard unsubmitted work. Previously shutdown submitted it after
+      * already waiting idle, even when initialization had failed. */
+@@ -1685,6 +1789,9 @@ static void release_device_resources(void) {
+     s_vram_layout = s_raw_layout = s_scratch_layout = s_up_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+     s_vcount = s_vbase = s_tcount = s_tbase = 0;
+     s_ds_blit_idx = 0;
++    s_ds_tex = s_ds_pack = VK_NULL_HANDLE;
++    memset(s_ds_blit_ring, 0, sizeof s_ds_blit_ring);
++    memset(s_cmd, 0, sizeof s_cmd);
+     s_up_nrects = 0;
+     s_prov_pending_count=0; s_prov_vram_frame=0; ++s_prov_error_epoch;
+     memset(s_prov_frame_count,0,sizeof s_prov_frame_count);
+@@ -1692,17 +1799,26 @@ static void release_device_resources(void) {
+     s_hd_sync_failed = 0;
+     rect_clear(&s_pack_dirty);
+     s_gpu_dirty = s_cpu_dirty = 0;
++    return 1;
+ }
+ 
++int vk_renderer_shutdown_retained(void) { return s_shutdown_retained; }
++
+ void vk_renderer_shutdown(void) {
+     s_ctx_ok = 0;
+     s_ready = 0;
+-    s_present_failed = 0;
+-    s_frame_idx = 0;
+     if (s_queue) {
+-        release_device_resources();
++        if (!release_device_resources()) {
++            s_shutdown_retained = 1;
++            s_scale_retry = 0;
++            s_present_failed = 1;
++            return;
++        }
+         s_queue = VK_NULL_HANDLE;
+     }
++    s_shutdown_retained = 0;
++    s_present_failed = 0;
++    s_frame_idx = 0;
+     if (s_dev) {
+         /* vkDestroyDevice is loaded first. The instance dispatch is a
+          * fallback if the device dispatch itself could not be loaded. */
+@@ -2037,6 +2153,11 @@ typedef struct {
+ static FsrFrame s_fsr_frames[VK_FRAMES];
+ static VkShaderModule s_fsr_easu_module, s_fsr_rcas_module;
+ static VkPipeline s_fsr_easu_pipe, s_fsr_rcas_pipe, s_movie_blur_pipe;
++/* Format capabilities belong to the physical device and are immutable for
++ * its lifetime. Avoid a driver query on every movie/FSR frame. */
++static VkPhysicalDevice s_fsr_caps_device;
++static VkFormat s_fsr_caps_format;
++static int s_fsr_caps_valid, s_fsr_caps_sampled;
+ static VkShaderModule s_movie_blur_module;
+ static VkPipelineLayout s_fsr_layout;
+ static VkDescriptorPool s_fsr_pool;
+@@ -2072,6 +2193,7 @@ static void pp_release_swapchain(void) {
+ }
+ 
+ static void pp_destroy_all(void) {
++    s_fsr_caps_valid = 0;
+     pp_release_swapchain();
+     if (s_movie_blur_module) { p_vkDestroyShaderModule(s_dev, s_movie_blur_module, NULL); s_movie_blur_module = VK_NULL_HANDLE; }
+     if (s_fsr_pool) { p_vkDestroyDescriptorPool(s_dev, s_fsr_pool, NULL); s_fsr_pool = VK_NULL_HANDLE; }
+@@ -2216,9 +2338,15 @@ static int fsr_init(void) {
+     if (!pp_init_device_objects() || !pp_init_swapchain_objects()) return 0;
+     if (s_sc_format != VK_FORMAT_B8G8R8A8_UNORM && s_sc_format != VK_FORMAT_R8G8B8A8_UNORM)
+         return 0;
+-    VkFormatProperties fp;
+-    p_vkGetPhysicalDeviceFormatProperties(s_phys, s_sc_format, &fp);
+-    if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) return 0;
++    if (!s_fsr_caps_valid || s_fsr_caps_device != s_phys || s_fsr_caps_format != s_sc_format) {
++        VkFormatProperties fp;
++        p_vkGetPhysicalDeviceFormatProperties(s_phys, s_sc_format, &fp);
++        s_fsr_caps_device = s_phys;
++        s_fsr_caps_format = s_sc_format;
++        s_fsr_caps_sampled = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
++        s_fsr_caps_valid = 1;
++    }
++    if (!s_fsr_caps_sampled) return 0;
+     if (!s_fsr_easu_module) s_fsr_easu_module = make_module(spv_fsr1_easu_frag, spv_fsr1_easu_frag_size);
+     if (!s_fsr_rcas_module) s_fsr_rcas_module = make_module(spv_fsr1_rcas_frag, spv_fsr1_rcas_frag_size);
+     if (!s_fsr_easu_module || !s_fsr_rcas_module) return 0;
+@@ -2618,7 +2746,7 @@ int vk_renderer_present_movie(const uint32_t *pixels, int w, int h,
+     p_vkCmdCopyBufferToImage(cb, f->buf, f->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bc);
+     img_to(cb, f->img, &f->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+     VkOffset3D dst[2];
+-    present_rect((int)s_sc_extent.width, (int)s_sc_extent.height, aspect_num, aspect_den, 0, dst);
++    present_rect((int)s_sc_extent.width, (int)s_sc_extent.height, aspect_num, aspect_den, s_movie_fill, dst);
+     const int bars = dst[0].x != 0 || dst[0].y != 0 ||
+                      dst[1].x != (int)s_sc_extent.width || dst[1].y != (int)s_sc_extent.height;
+     const int largest = w > h ? w : h;
+@@ -3519,7 +3647,7 @@ static int ensure_hd_query_cpu(uint16_t page, uint16_t clut_x, uint16_t clut_y)
+  * backend's init calls sw_renderer_init). When Vulkan is active the SW mirror
+  * is just the CPU readback target. */
+ static void vkb_init(uint16_t *vram) { s_vram = vram; s_cpu_dirty = 0; sw_renderer_init(vram); }
+-static void vkb_set_scale(int scale) { if (scale >= 1 && scale <= 4) s_scale = scale; }
++static void vkb_set_scale(int scale) { if (!s_ctx_ok && scale >= 1 && scale <= 8) s_scale = scale; }
+ static int  vkb_scale(void) { return s_scale; }
+ static void vkb_set_texture_filter(int b) { s_texfilter = b ? 1 : 0; }
+ static int  vkb_texture_filter(void) { return s_texfilter; }
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+index e1fd4a7..06a49f3 100644
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -1,3 +1,4 @@
++extern "C" const char *dragoon_report_path(const char *);
+ #include "audio_sync.h"
+ #include "audio_catchup.h"
+ /* main.cpp — Phase 3 runtime entry point.
+@@ -8,6 +9,10 @@
+  */
+ 
+ #include "cpu_state.h"
++#if defined(DRAGOON_PS5) && defined(LOD_FMV_TRACE) && LOD_FMV_TRACE
++#include "lod_fmv_trace.h"
++extern "C" int lod_fmv_write_usb(const void *,unsigned);
++#endif
+ #include "mod_netplay.h"
+ #include "mod_memory.h"
+ #include "mod_texture_banks.h"
+@@ -1119,6 +1124,9 @@ extern "C" void psx_frontend_on_savestate_refused(int is_load, int slot,
+ }
+ 
+ extern "C" void psx_frontend_on_savestate_loaded(void) {
++#if defined(DRAGOON_PS5) && defined(LOD_FMV_TRACE) && LOD_FMV_TRACE
++    lod_fmv_boundary_reset();
++#endif
+     ++s_fmv_timeline_epoch;
+     psx_projection_reset_session();
+     psx_local_mouse_reset();
+@@ -1488,7 +1496,7 @@ static bool          g_video_scale_applies = true;
+ static bool          g_video_hidpi_window = false;
+ 
+ static int video_scale_ceiling(void) {
+-    return g_video_renderer == 1 ? GL_MAX_INTERNAL_SCALE : SW_MAX_INTERNAL_SCALE;
++    return g_video_renderer == 1 ? GL_MAX_INTERNAL_SCALE : g_video_renderer == 2 ? 8 : SW_MAX_INTERNAL_SCALE;
+ }
+ 
+ /* Session priority: environment override, a title mod's request
+@@ -2459,6 +2467,17 @@ extern "C" int psx_debug_window_size(int w, int h) {
+ 
+ static bool          g_gl_active = false;    /* GL context live -> GL present path */
+ static bool          g_vk_active = false;    /* Vulkan context live -> VK present path */
++/* Do not release the SDL window or reinitialize after an unretired GPU wait. */
++static void dragoon_vk_shutdown_or_exit(void) {
++    vk_renderer_shutdown();
++#if defined(DRAGOON_PS5)
++    if (vk_renderer_shutdown_retained()) {
++        std::fprintf(stderr, "Dragoon: Vulkan work retained at shutdown; terminating without SDL teardown\n");
++        std::fflush(stderr);
++        std::_Exit(1);
++    }
++#endif
++}
+ #if defined(DRAGOON_PS5)
+ struct DragoonVideoPreferences {
+     int gameplay_fill = 1;
+@@ -2472,6 +2491,8 @@ struct DragoonVideoPreferences {
+ static DragoonVideoPreferences s_dragoon_video;
+ static std::filesystem::path s_dragoon_video_path;
+ static bool s_dragoon_movie_advancing;
++#include "dragoon_movie_advance.h"
++static unsigned s_dragoon_movie_xa_gap;
+ 
+ static bool dragoon_movie_active() {
+     return gpu_display_is_depth24() && mdec_recently_active(8) &&
+@@ -2481,6 +2502,10 @@ static bool dragoon_movie_active() {
+ static void dragoon_video_load(const std::filesystem::path& saves) {
+     s_dragoon_video_path = saves / "display.cfg";
+     std::ifstream in(s_dragoon_video_path);
++    s_dragoon_video_path = saves / "display-audio-r1.cfg";
++    std::ifstream profile(s_dragoon_video_path);
++    const bool baseline = !profile;
++    if (!baseline) in.swap(profile);
+     DragoonVideoPreferences saved;
+     int version;
+     // The previous stretch selection migrates to blurred borders. Existing
+@@ -2489,10 +2514,14 @@ static void dragoon_video_load(const std::filesystem::path& saves) {
+             >> saved.linear >> saved.scale >> saved.fsr >> saved.sharpness) &&
+         (version == 2 || version == 3) &&
+         (unsigned)saved.gameplay_fill <= 1 && (unsigned)saved.movie_blur <= 1 &&
+-        (unsigned)saved.linear <= 1 && saved.scale >= 1 && saved.scale <= 4 &&
++        (unsigned)saved.linear <= 1 && saved.scale >= 1 && saved.scale <= 2 &&
+         (unsigned)saved.fsr <= 1 && (unsigned)saved.sharpness <= 100) {
+         s_dragoon_video = saved;
+     }
++    if (baseline) {
++        s_dragoon_video.scale = 1;
++        s_dragoon_video.fsr = 0;
++    }
+ }
+ 
+ static int* dragoon_video_setting(DragoonMenuSetting setting) {
+@@ -2508,32 +2537,64 @@ static int* dragoon_video_setting(DragoonMenuSetting setting) {
+ }
+ 
+ static int dragoon_video_get(void*, DragoonMenuSetting setting, int* value) {
++#if defined(LOD_FMV_TRACE) && LOD_FMV_TRACE
++    if (setting == DRAGOON_MENU_TRACE) { *value = lod_fmv_status(); return g_vk_active; }
++#endif
+     if (setting == DRAGOON_MENU_ADVANCE_MOVIE) {
+         *value = 0;
+         return g_vk_active && dragoon_movie_active();
+     }
++    if (setting == DRAGOON_MENU_HD) {
++        *value = gpu_hd_textures_replacements_enabled() != 0;
++        return g_vk_active;
++    }
+     const int* stored = dragoon_video_setting(setting);
+     if (!g_vk_active || !stored) return 0;
++    if (setting == DRAGOON_MENU_SCALE) dragoon_menu_set_effective_scale(gr_scale());
+     *value = *stored;
+     return 1;
+ }
+ 
+ static void dragoon_video_apply() {
+-    vk_renderer_set_display_fill(s_dragoon_video.gameplay_fill, 0);
++    vk_renderer_set_display_fill(s_dragoon_video.gameplay_fill, s_dragoon_video.gameplay_fill);
+     vk_renderer_set_fsr(s_dragoon_video.fsr, s_dragoon_video.sharpness);
+     g_video_aa = s_dragoon_video.linear != 0;
+ }
+ 
+ static int dragoon_video_set(void*, DragoonMenuSetting setting, int value) {
++#if defined(LOD_FMV_TRACE) && LOD_FMV_TRACE
++    if (setting == DRAGOON_MENU_TRACE) return value == 1 && g_vk_active && lod_fmv_arm_or_stop();
++#endif
+     if (setting == DRAGOON_MENU_ADVANCE_MOVIE) {
+         if (value != 1 || !g_vk_active || !dragoon_movie_active()) return 0;
+         s_dragoon_movie_advancing = true;
++        s_dragoon_movie_xa_gap = 0;
+         std::fprintf(stdout, "Dragoon: fast-forwarding movie to its normal end\n");
+         return 1;
+     }
++    if (setting == DRAGOON_MENU_HD) {
++        if (!g_vk_active || (unsigned)value > 1) return 0;
++        if (!value) {
++            gpu_hd_textures_shutdown();
++            return 1;
++        }
++        const char* root = std::getenv("PSXRECOMP_HD_TEXTURE_ROOT");
++        char error[256] = {};
++        if (!root || !*root || !gpu_hd_textures_configure(root, 1, 0, error, sizeof error)) {
++            std::fprintf(stderr, "Dragoon: cannot enable HD textures: %s\n", *error ? error : "missing pack root");
++            return 0;
++        }
++        GpuHdTextureDiag stats{};
++        gpu_hd_textures_get_diag(&stats);
++        if (!stats.replacement_count) {
++            gpu_hd_textures_shutdown();
++            return 0;
++        }
++        return 1;
++    }
+     int* stored = dragoon_video_setting(setting);
+     if (!g_vk_active || !stored) return 0;
+-    const int maximum = setting == DRAGOON_MENU_SCALE ? 4 :
++    const int maximum = setting == DRAGOON_MENU_SCALE ? 2 :
+                         setting == DRAGOON_MENU_FSR_SHARPNESS ? 100 : 1;
+     const int minimum = setting == DRAGOON_MENU_SCALE ? 1 : 0;
+     if (value < minimum || value > maximum) return 0;
+@@ -2911,7 +2972,7 @@ extern "C" void psx_frontend_netplay_force_sw_gpu(void) {
+     if (g_vk_active) {
+         /* Vulkan CPU-auth present not wired yet — tear down to SW SDL. */
+         vk_renderer_sync_cpu();
+-        vk_renderer_shutdown();
++        dragoon_vk_shutdown_or_exit();
+         g_vk_active = false;
+         s_netplay_gl_present = 0;
+     }
+@@ -3055,7 +3116,11 @@ static std::filesystem::path find_upward(std::filesystem::path start,
+                                          const std::filesystem::path& marker) {
+     std::error_code ec;
+     start = PSXRecompV4::host_absolute(start, ec);
++    #if defined(DRAGOON_PS5)
++    if (ec) return {};
++#else
+     if (ec) start = std::filesystem::current_path();
++#endif
+     if (!std::filesystem::is_directory(start, ec)) start = start.parent_path();
+ 
+     for (;;) {
+@@ -4464,7 +4529,7 @@ static void teardown_game_session_keep_lobby(void) {
+     if (s_drc_ready) { rab_free(&s_drc); s_drc_ready = false; }
+     close_controller();
+     if (g_vk_active) {
+-        vk_renderer_shutdown();
++        dragoon_vk_shutdown_or_exit();
+         g_vk_active = false;
+     }
+     if (g_gl_active) {
+@@ -4519,7 +4584,24 @@ static void sdl_audio_gain_ramp(int16_t* buf, int frames, float g0, float g1) {
+  * sdl_audio_fadein_left is declared with present_session_reset. */
+ static const int sdl_audio_fade_samples = 44100 * 40 / 1000;  /* 40 ms */
+ 
++#if defined(DRAGOON_PS5)
++#include "recovery.h"
++static unsigned lod_omitted_presents = 0;
++static bool s_lod_audio_diag_collect = false;
++static uint64_t s_lod_audio_previous_pump = 0, s_lod_audio_max_pump_gap = 0;
++static uint64_t s_lod_audio_spu_dropped = 0;
++#endif
+ static void sdl_audio_pump(bool discard_output = false) {
++#if defined(DRAGOON_PS5)
++    if (s_lod_audio_diag_collect && sdl_audio_device && !discard_output) {
++        const uint64_t now = SDL_GetPerformanceCounter();
++        if (s_lod_audio_previous_pump && now >= s_lod_audio_previous_pump)
++            s_lod_audio_max_pump_gap = std::max(s_lod_audio_max_pump_gap, now - s_lod_audio_previous_pump);
++        s_lod_audio_previous_pump = now;
++    } else {
++        s_lod_audio_previous_pump = 0;
++    }
++#endif
+     /* Guest-cycle SPU advance must not depend on host audio device/backpressure.
+      * Win↔Linux rollback forked on aux/spu when one peer skipped spu_render
+      * (queue full / !drc / no device) while the other kept advancing. */
+@@ -4555,7 +4637,9 @@ static void sdl_audio_pump(bool discard_output = false) {
+          * while the callback keeps pulling); those dry pulls are the mute,
+          * not gaps — resync past them instead of reporting them. */
+         rab_stats st;
++        psx_sdl_audio_lock(sdl_audio_device);
+         rab_get_stats(&s_drc, &st);
++        psx_sdl_audio_unlock(sdl_audio_device);
+         static uint64_t prev_underruns = 0;
+         extern int g_audio_unmute_resync;
+         if (g_audio_unmute_resync) {
+@@ -4594,6 +4678,10 @@ static void sdl_audio_pump(bool discard_output = false) {
+          * newest buffer to the host and drops the older output, never the
+          * SPU time it represents. */
+         if (discard_output) g_turbo_audio_sink_frames += (uint64_t)(frames - buf_frames);
++#if defined(DRAGOON_PS5)
++        if (s_lod_audio_diag_collect && !discard_output)
++            s_lod_audio_spu_dropped += (uint64_t)(frames - buf_frames);
++#endif
+         spu_output_drop((uint32_t)(frames - buf_frames));
+         frames = buf_frames;
+     }
+@@ -4679,7 +4767,9 @@ extern "C" int psx_audio_out_stats(double *fill_ms, double *target_ms,
+         return sdl_audio_device != 0;
+     }
+     rab_stats st;
++    psx_sdl_audio_lock(sdl_audio_device);
+     rab_get_stats(&s_drc, &st);
++    psx_sdl_audio_unlock(sdl_audio_device);
+     *fill_ms = st.last_fill_ms;
+     *target_ms = s_drc.cfg.target_ms;
+     *underruns = st.underrun_events;
+@@ -4759,7 +4849,14 @@ static void runtime_perf_init() {
+     if (g_runtime_perf.initialized) return;
+     g_runtime_perf.initialized = true;
+     const char *enabled = std::getenv("PSX_RUNTIME_PERF_DIAG");
++#if defined(DRAGOON_PS5)
++    /* Bounded diagnostics for the console build; explicit 0 opts out. */
++    g_runtime_perf.enabled = !enabled || (enabled[0] && enabled[0] != '0');
++    g_runtime_perf.interval_ms = 10000;
++    s_lod_audio_diag_collect = g_runtime_perf.enabled;
++#else
+     g_runtime_perf.enabled = enabled && enabled[0] && enabled[0] != '0';
++#endif
+     if (!g_runtime_perf.enabled) return;
+ 
+     g_runtime_perf.frequency = SDL_GetPerformanceFrequency();
+@@ -5146,6 +5243,12 @@ static void runtime_perf_diag_tick() {
+     const uint64_t interval_ticks =
+         g_runtime_perf.frequency * (uint64_t)g_runtime_perf.interval_ms / 1000u;
+     if (have_last && now - last.counter < interval_ticks) return;
++#if defined(DRAGOON_PS5)
++    /* Stop both reporting and instrumentation after 30 minutes at default rate. */
++    static unsigned reports = 0;
++    if (have_last && reports >= 180) { g_runtime_perf.enabled = false; s_lod_audio_diag_collect = false; return; }
++    if (have_last) ++reports;
++#endif
+ 
+     RuntimePerfSnapshot current = runtime_perf_snapshot(now);
+     AudioTraceStats audio;
+@@ -5155,7 +5258,6 @@ static void runtime_perf_diag_tick() {
+     int legacy = 0, host_rate = 0;
+     psx_audio_out_stats(&fill_ms, &target_ms, &underruns, &overflows, &correction,
+                         &legacy, &host_rate);
+-    (void)target_ms;
+     uint64_t up[6] = {0};
+     gl_renderer_runtime_diag(up);
+     uint64_t overlay_load_us = 0, overlay_load_max_us = 0, overlay_load_last_us = 0;
+@@ -5187,7 +5289,7 @@ static void runtime_perf_diag_tick() {
+     const double sim_ms = work_ms;
+     std::fprintf(stdout,
+         "psxrecomp: runtime cadence: guest=%.2f Hz, spu=%.1f Hz, "
+-        "audio_fill=%.1f ms, underruns=+%llu, overflows=+%llu, corr=%+.5f; "
++        "audio_fill=%.1f ms, target=%.1f ms, host_rate=%d Hz, legacy=%d, underruns=+%llu, overflows=+%llu, corr=%+.5f; "
+         "GL upload=%.1f calls/s %.1f rect/s %.2f Mpix/s, "
+         "cpu=%.1f tex=%.1f draw=%.1f ms/s; "
+         "work guest=%.1f pacer=%.1f canonical=%.1f sim=%.1f "
+@@ -5200,7 +5302,7 @@ static void runtime_perf_diag_tick() {
+         "capture triggers=+%u overlays=+%d last_dispatch_delta=%llu\n",
+         (double)(current.frame - last.frame) / dt,
+         (double)(audio.tap_frames[AUDIO_TAP_SPU_OUT] - last_spu) / dt,
+-        fill_ms, (unsigned long long)(underruns - last_underruns),
++        fill_ms, target_ms, host_rate, legacy, (unsigned long long)(underruns - last_underruns),
+         (unsigned long long)(overflows - last_overflows), correction,
+         (double)(up[0] - last_up[0]) / dt,
+         (double)(up[1] - last_up[1]) / dt,
+@@ -5232,6 +5334,13 @@ static void runtime_perf_diag_tick() {
+         current.capture_triggers - last.capture_triggers,
+         current.capture_overlays - last.capture_overlays,
+         (unsigned long long)current.capture_last_dispatch_delta);
++#if defined(DRAGOON_PS5)
++    std::fprintf(stdout, "LOD audio producer: max_pump_gap_ms=%.2f, spu_dropped_frames=%llu (gaps may include pauses)\n",
++        runtime_perf_ticks_ms(s_lod_audio_max_pump_gap), (unsigned long long)s_lod_audio_spu_dropped);
++    std::fprintf(stdout,"LOD audio-r1: omitted presents=%u\n", lod_omitted_presents);
++    lod_omitted_presents = 0;
++    s_lod_audio_max_pump_gap = 0;
++#endif
+     PSXOpenXRStats xr{};
+     psx_openxr_stats(&xr);
+     if (xr.enabled) {
+@@ -8315,7 +8424,8 @@ static void depth24_stage_scanout(const GpuDisplayInfo *di, uint32_t *buf,
+     /* gpu.c stages the visible rows and black-fills the uncovered trailing
+      * columns (the same code depth24_present_hold_exec_test renders). */
+     const uint32_t rows = gpu_depth24_stage_scanout(
+-        di, buf, w, (uint32_t)g_video_depth24_trailing_margin);
++        di, buf, w, gpu_depth24_rgb_limit(di->display_x, w) == w
++                       ? 0u : (uint32_t)g_video_depth24_trailing_margin);
+     if (rows == 0u || w < 8u || s_d24_cutover_blank <= 0)
+         return;
+     s_d24_cutover_blank--;
+@@ -9507,6 +9617,14 @@ static void audio_buffer_diagnostics_tick() {
+ 
+ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+     NetplayVblankEpilogue ep{};
++#if defined(DRAGOON_PS5) && defined(LOD_FMV_TRACE) && LOD_FMV_TRACE
++    const int trace_blocked=psx_netplay_active() || psx_netplay_is_resimulating() ||
++        psx_netplay_rb_is_resimulating() || psx_selfcheck_resim_active();
++    lod_fmv_frame(debug_cpu_ptr,mdec_get_decode_count(),s_frame_count,cdrom_xa_stream_active(),
++                  cdrom_fmv_stream_pending(),gpu_display_is_depth24(),trace_blocked);
++    static unsigned trace_flush_ticks;
++    if (!trace_blocked && (++trace_flush_ticks % 120u)==0) lod_fmv_write_pending(lod_fmv_write_usb);
++#endif
+     /* Guest quantum for this vblank is complete. Drop top-level-resume armed
+      * by any resume_at (savestate / selfcheck / RB) during that quantum — the
+      * next tick has a live native chain under its dispatch again. */
+@@ -9901,7 +10019,9 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+     // The menu accelerates the original movie logic without changing its state
+     // or simulating a button press. Stop when streaming movie evidence ends.
+     if (s_dragoon_movie_advancing) {
+-        if (dragoon_movie_active()) fmv_skip_active = 1;
++        if (dragoon_movie_advance_step(1, gpu_display_is_depth24(), mdec_recently_active(8),
++                cdrom_xa_stream_active(), psx_netplay_active() || psx_selfcheck_resim_active(),
++                &s_dragoon_movie_xa_gap)) fmv_skip_active = 1;
+         else s_dragoon_movie_advancing = false;
+     }
+ #endif
+@@ -10115,6 +10235,27 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+         s_netplay_depth24_present_skip = 0;
+     }
+ 
++#if defined(DRAGOON_PS5) && !defined(PSX_SDL_NO_AUDIO)
++    // Only cut presentation work. Input, SPU and game logic already ran.
++    static LodAudioRecovery recovery;
++    bool eligible = g_vk_active && sdl_audio_device && s_drc_ready &&
++        s_audio_gate == AUDIO_GATE_NORMAL && !audio_legacy_mode() &&
++        !manual_turbo_active && !turbo_loads_active && !fmv_skip_active &&
++        !psx_netplay_active() && !psx_selfcheck_resim_active();
++    double fill = 0, target = 0;
++    if (eligible) {
++        psx_sdl_audio_lock(sdl_audio_device);
++        eligible = s_drc.primed != 0;
++        fill = rab_fill_ms(&s_drc);
++        target = s_drc.cfg.target_ms;
++        psx_sdl_audio_unlock(sdl_audio_device);
++    }
++    if (recovery.skip(eligible, fill, target)) {
++        ++lod_omitted_presents;
++        ep.skip_pace = 1;
++        return ep;
++    }
++#endif
+     /* Offline wall-clock pacing before present. Skipped when driver vsync
+      * owns cadence (~60 Hz panel) so the two waits cannot double-block.
+      * Netplay paces in the epilogue AFTER present so Swap overlaps the
+@@ -10403,27 +10544,40 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+                  * chain — this loop was the FMV present-side cost. */
+                 depth24_stage_scanout(&di, sdl_pixel_buf, present_w);
+ #if defined(DRAGOON_PS5)
+-                // US Disc 1's STR pictures use 192 authored rows in the
+-                // center of the 240-line scanout. Ignore packed VRAM outside
+-                // that band only for a recognized active movie geometry.
+-                constexpr uint32_t canvas_rows = 240, movie_rows = 192;
+-                constexpr uint32_t movie_top = (canvas_rows - movie_rows) / 2;
+-                if (dragoon_movie_active() && present_h == canvas_rows &&
+-                    (present_w == 320 || present_w == 640) &&
+-                    di.screen_origin_y <= movie_top &&
+-                    di.screen_origin_y + di.height >= movie_top + movie_rows) {
+-                    const uint32_t* movie = sdl_pixel_buf + (size_t)movie_top * present_w;
+-                    // Use the physical aspect of the active band in the 4:3
+-                    // canvas. The 640-wide decode uses denser horizontal samples.
+-                    if (vk_renderer_present_movie(movie, (int)present_w, (int)movie_rows,
+-                                                  4 * canvas_rows, 3 * movie_rows,
+-                                                  g_video_aa, s_dragoon_video.movie_blur)) {
+-                        netplay_note_present();
+-                        return ep;
++                // Disc 1 STR. Frame geometry stays valid across XA packet gaps.
++                if (present_h == 240 && (present_w == 320 || present_w == 640) &&
++                    di.screen_origin_y < 216 && di.height > 0) {
++                    const uint32_t top = std::max(24u, (uint32_t)di.screen_origin_y);
++                    const uint32_t end = std::min(216u, (uint32_t)di.screen_origin_y +
++                                                        std::min(240u, (uint32_t)di.height));
++                    const uint32_t lim = gpu_depth24_rgb_limit(di.display_x, present_w);
++                    const uint32_t margin = (uint32_t)g_video_depth24_trailing_margin;
++                    uint32_t width = present_w;
++                    if (lim != width && margin && margin < width) {
++                        width -= margin;
++                        if (lim && lim < width) width = lim;
++                    }
++                    if (end >= top + 160 && width >= present_w * 3 / 4) {
++                        const uint32_t rows = end - top;
++                        const uint32_t* movie = sdl_pixel_buf + (size_t)top * present_w;
++                        static uint32_t packed[640 * 192];
++                        if (width != present_w) {
++                            for (uint32_t y = 0; y < rows; ++y)
++                                std::copy_n(movie + y * present_w, width, packed + y * width);
++                            movie = packed;
++                        }
++                        static bool logged = false;
++                        if (!logged) {
++                            std::fprintf(stderr, "LOD frame-r1 movie: canvas=%u top=%u rows=%u width=%u limit=%u fill=%d\n",
++                                (unsigned)present_w, top, rows, width, lim, s_dragoon_video.gameplay_fill);
++                            logged = true;
++                        }
++                        if (vk_renderer_present_movie(movie, width, rows, 960, 576,
++                                                      g_video_aa, s_dragoon_video.movie_blur)) {
++                            netplay_note_present();
++                            return ep;
++                        }
+                     }
+-                    std::fill_n(sdl_pixel_buf, (size_t)movie_top * present_w, 0xff000000u);
+-                    std::fill_n(sdl_pixel_buf + (size_t)(movie_top + movie_rows) * present_w,
+-                                (size_t)movie_top * present_w, 0xff000000u);
+                 }
+                 const int linear = g_video_aa ? 1 : 0;
+ #else
+@@ -10827,7 +10981,7 @@ static void dynres_setup(void) {
+     }
+     if (const char* e = std::getenv("PSX_DYNRES_TRACE"); e && *e) {
+ #if defined(DRAGOON_PS5)
+-        g_dynres.trace = std::fopen(PSX_RUNTIME_REPORT_PATH("dynamic-resolution.csv"), "w");
++        g_dynres.trace = std::fopen(dragoon_report_path("dynamic-resolution.csv"), "w");
+ #else
+         g_dynres.trace = std::fopen(e, "w");
+ #endif
+@@ -12341,7 +12495,11 @@ namespace {
+      * directory rather than to the cwd. */
+     std::filesystem::path ae_np_lan_file() {
+         const auto exe = exe_dir_from_argv(g_lnch_argv0 ? g_lnch_argv0 : "");
++        #if defined(DRAGOON_PS5)
++        if (exe.empty()) return {};
++#else
+         if (exe.empty()) return std::filesystem::current_path() / "netplay_lan_lobby.txt";
++#endif
+         return exe / "netplay_lan_lobby.txt";
+     }
+ 
+@@ -17901,6 +18059,9 @@ static void host_pause_service(void) {
+ }
+ 
+ int main(int argc, char** argv) {
++#if defined(DRAGOON_PS5)
++    std::fprintf(stderr, "Dragoon build: scale-trace-dev-20261118\n");
++#endif
+     g_main_argc = argc;
+     g_main_argv = argv;
+ #if !defined(DRAGOON_PS5)
+@@ -20771,6 +20932,9 @@ session_reboot:
+      * rematch must start from cycle 0 or vblanks never fire again. */
+     psx_cycles_reset_for_boot();
+     starvation_ring_reset();
++#if defined(DRAGOON_PS5) && defined(LOD_FMV_TRACE) && LOD_FMV_TRACE
++    lod_fmv_boundary_reset();
++#endif
+     present_session_reset();
+     /* Rematch ≈ cold start for netplay sim residue a cold peer lacks
+      * (pad edges, dig0 latch, tip densify, FMV flags, IRQ resume).
+@@ -20933,9 +21097,9 @@ session_reboot:
+         /* Per-backend ceiling. OpenGL allocates its hr surface at context init
+          * and clamps there to the driver's texture limits and a memory budget
+          * (gl_scale_limits.h), so only its compile-time bound applies here.
+-         * Software keeps a CPU mirror of 1 MiB*S^2 and Vulkan accepts 1..4. */
++         * Software keeps a CPU mirror of 1 MiB*S^2; Vulkan checks requested scales 1..8. */
+         const int ceiling = (g_video_renderer == 1) ? GL_MAX_INTERNAL_SCALE
+-                                                    : SW_MAX_INTERNAL_SCALE;
++                                                    : g_video_renderer == 2 ? 8 : SW_MAX_INTERNAL_SCALE;
+         if (g_video_scale > ceiling) {
+             std::fprintf(stdout, "psxrecomp: supersampling %dx clamped to %dx "
+                          "(%s maximum)\n", g_video_scale, ceiling,
+@@ -21251,13 +21415,17 @@ session_reboot:
+ #if defined(DRAGOON_PS5)
+     const DragoonMenuCallbacks dragoon_menu_callbacks = {
+         nullptr,
+-        DRAGOON_MENU_CAP(DRAGOON_MENU_GAMEPLAY_FILL) |
++        DRAGOON_MENU_CAP(DRAGOON_MENU_HD) | DRAGOON_MENU_CAP(DRAGOON_MENU_GAMEPLAY_FILL) |
+         DRAGOON_MENU_CAP(DRAGOON_MENU_FMV_BLUR) |
+         DRAGOON_MENU_CAP(DRAGOON_MENU_FILTER) |
+         DRAGOON_MENU_CAP(DRAGOON_MENU_FSR) |
+         DRAGOON_MENU_CAP(DRAGOON_MENU_FSR_SHARPNESS) |
+         DRAGOON_MENU_CAP(DRAGOON_MENU_SCALE) |
+-        DRAGOON_MENU_CAP(DRAGOON_MENU_ADVANCE_MOVIE),
++        DRAGOON_MENU_CAP(DRAGOON_MENU_ADVANCE_MOVIE)
++#if defined(LOD_FMV_TRACE) && LOD_FMV_TRACE
++        | DRAGOON_MENU_CAP(DRAGOON_MENU_TRACE)
++#endif
++        ,
+         dragoon_video_get, dragoon_video_set
+     };
+     dragoon_menu_init(&dragoon_menu_callbacks);
+@@ -21715,15 +21883,17 @@ session_reboot:
+         std::fprintf(stderr, "psxrecomp: Vulkan guest renderer %s\n",
+                      g_vk_active ? "initialized" : "unavailable");
+ #if defined(DRAGOON_PS5)
+-        if (g_vk_active && std::getenv("DRAGOON_HD_EXPERIMENTAL") &&
+-            std::strcmp(std::getenv("DRAGOON_HD_EXPERIMENTAL"), "1") == 0) {
+-            const char* root = std::getenv("PSXRECOMP_HD_TEXTURE_ROOT");
+-            char error[256] = {};
+-            if (!gpu_hd_textures_configure(root, 1, 0, error, sizeof error))
+-                std::fprintf(stderr, "Dragoon: optional texture pack unavailable: %s\n", error);
+-        }
++        std::fprintf(stderr, "Dragoon audio-r1: HD replacements off at launch; enable in options\n");
+ #endif
++#if defined(DRAGOON_PS5)
++        if (!g_vk_active) {
++            std::fprintf(stderr, "Dragoon: Vulkan startup failed; exiting without software fallback or SDL teardown\n");
++            std::fflush(stderr);
++            std::_Exit(1);
++        }
++#else
+         if (!g_vk_active) gr_set_backend(GR_BACKEND_SOFTWARE);
++#endif
+         if (!netplay_cpu_auth_gpu())
+             g_video_scale = gr_scale();
+     }
+@@ -22346,7 +22516,7 @@ session_reboot:
+      * see exactly which targets led to the null PC. (CLAUDE.md ring-buffer
+      * model: consume the always-on ring after the fact, not arm-and-time.) */
+     {
+-        FILE* tf = std::fopen(PSX_RUNTIME_REPORT_PATH("psx_cps_exit_trace.json"), "wb");
++        FILE* tf = std::fopen(dragoon_report_path("psx_cps_exit_trace.json"), "wb");
+         if (tf) {
+             std::fprintf(tf, "{\n  \"final_pc\": \"0x%08X\",\n  \"final_ra\": \"0x%08X\",\n"
+                             "  \"final_sp\": \"0x%08X\",\n  \"fntrace_seq\": %llu,\n  \"tail\": [\n",
+@@ -22398,7 +22568,7 @@ session_reboot:
+ 
+     shutdown_runtime();
+     if (g_gl_active) gl_renderer_shutdown();
+-    if (g_vk_active) vk_renderer_shutdown();
++    if (g_vk_active) dragoon_vk_shutdown_or_exit();
+     SDL_DestroyTexture(sdl_texture);   /* NULL-safe in GL mode */
+     SDL_DestroyRenderer(sdl_renderer); /* NULL-safe in GL mode */
+     SDL_DestroyWindow(sdl_window);
+@@ -23053,3 +23223,4 @@ soft_return_lobby:
+     SDL_Quit();
+     return 0;
+ }
++
+diff --git a/runtime/src/recovery.h b/runtime/src/recovery.h
+new file mode 100644
+index 0000000..3ae0977
+--- /dev/null
++++ b/runtime/src/recovery.h
+@@ -0,0 +1,16 @@
++struct LodAudioRecovery {
++    int cooldown = 0;
++    bool recovering = false;
++    bool skip(bool active, double fill, double target) {
++        if (!active || target <= 0 || fill >= target * 0.90) {
++            recovering = false;
++            cooldown = 0;
++            return false;
++        }
++        if (fill < target * 0.65) recovering = true;
++        if (!recovering) return false;
++        if (cooldown > 0) { --cooldown; return false; }
++        cooldown = 3;
++        return true;
++    }
++};
